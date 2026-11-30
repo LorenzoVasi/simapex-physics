@@ -91,6 +91,52 @@ public class TuningTests
     }
 
     [Fact]
+    public void Clutch_marked_releases_are_found_even_when_the_wheel_stays_still()
+    {
+        var rng = new Random(5);
+        var frames = new List<TelemetryFrame>();
+        double dt = 0.01;
+        for (int i = 0; i < 6000; i++)
+        {
+            double t = i * dt;
+            double s = 0.001 * Gaussian(rng);
+            // Clutch taps at 10 s (calm release), 30 s (well damped, zeta 0.2) and at 50 s while slow (ignored).
+            double clutch = (t is >= 10 and < 10.4) || (t is >= 30 and < 30.4) || (t is >= 50 and < 50.4) ? 1 : 0;
+            if (t >= 30.75 && t < 33)
+            {
+                s += 0.08 * Math.Exp(-0.2 * 2 * Math.PI * 6 * (t - 30.75)) * Math.Sin(2 * Math.PI * 6 * (t - 30.75));
+            }
+
+            double speed = t >= 45 ? 80 : 220;
+            frames.Add(new TelemetryFrame(t, 1, speed, 0, 0, s, 0, 0, 0, false, 5, false, clutch));
+        }
+
+        var r = HandsOffAnalysis.Analyse(frames);
+
+        Assert.Equal(2, r.MarkedReleases.Count);
+        var calm = r.MarkedReleases[0];
+        Assert.InRange(calm.Time, 10.3, 10.5);
+        Assert.False(calm.Oscillating);
+        Assert.InRange(calm.Duration, 3.5, 4.01);
+        var damped = r.MarkedReleases[1];
+        Assert.True(damped.Oscillating);
+        Assert.NotNull(damped.Episode);
+        Assert.InRange(damped.Episode.DampingRatio, 0.12, 0.3);
+        Assert.Equal(2, r.Trials);
+        Assert.True(r.Passed);
+    }
+
+    [Fact]
+    public void Clutch_held_too_long_is_not_a_marker()
+    {
+        var frames = Enumerable.Range(0, 1000)
+            .Select(i => new TelemetryFrame(i * 0.01, 1, 200, 0, 0, 0, 0, 0, 0, false, 5, false, i is >= 100 and < 400 ? 1 : 0))
+            .ToList();
+
+        Assert.Empty(HandsOffAnalysis.FindMarkers(frames));
+    }
+
+    [Fact]
     public void Brake_events_and_abs_onset_are_measured()
     {
         var frames = new List<TelemetryFrame>();

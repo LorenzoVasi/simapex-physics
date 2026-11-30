@@ -40,11 +40,26 @@ catch (Exception ex) when (ex is IOException or InvalidOperationException or Una
     return 1;
 }
 
-static int Replay(List<string> folders, FrameMapper mapper, Report report)
+static int Replay(List<string> args, FrameMapper mapper, Report report)
 {
+    // --strength <pct>: LMU FFB strength in force during the recordings, so the strength column is absolute.
+    double strength = 10000;
+    int s = args.IndexOf("--strength");
+    if (s >= 0)
+    {
+        if (s + 1 >= args.Count || !double.TryParse(args[s + 1].Replace(',', '.'), NumberStyles.Float, CultureInfo.InvariantCulture, out double pct) || pct is <= 0 or > 100)
+        {
+            throw new FormatException("--strength vuole la forza FFB di LMU in percentuale (1–100).");
+        }
+
+        strength = pct * 100;
+        args.RemoveRange(s, 2);
+    }
+
+    var folders = args;
     if (folders.Count == 0)
     {
-        throw new InvalidOperationException("Uso: SimApex.Tune --replay <cartella sessione> [altre cartelle]");
+        throw new InvalidOperationException("Uso: SimApex.Tune --replay <cartella sessione> [altre cartelle] [--strength <% FFB LMU durante la registrazione>]");
     }
 
     var all = new List<TelemetryFrame>();
@@ -59,7 +74,18 @@ static int Replay(List<string> folders, FrameMapper mapper, Report report)
     var handsOff = HandsOffAnalysis.Analyse(all);
     var ffb = FfbGainAnalysis.Analyse(all, TargetSaturation, exclude: InEpisode(handsOff));
     report.Section("T1 – Guadagno FFB (episodi a volante libero esclusi)");
-    report.Block(ffb is null ? "Dati insufficienti." : DescribeFfb(ffb, 10000) + "(le percentuali di forza LMU sono riferite a 100% come base)");
+    string basis = s >= 0 ? F($"(forza LMU durante la registrazione: {strength / 100:0}%)") : "(forza LMU durante la registrazione non indicata: percentuali riferite a 100%; usa --strength)";
+    if (ffb is null)
+    {
+        report.Block("Dati insufficienti.");
+    }
+    else
+    {
+        var (value, low, high) = RecommendStrength(ffb, strength);
+        report.Block(DescribeFfb(ffb, strength) + basis + Environment.NewLine
+            + F($"Forza FFB consigliata in LMU: {value / 100:0}% (IC95% {low / 100:0}–{high / 100:0}%)."));
+    }
+
     report.Section("T2 – Stabilità a volante libero");
     report.Block(DescribeHandsOff(handsOff));
     report.Section("T3 – Frenata e ABS in pista");
@@ -129,8 +155,10 @@ static int Interactive(FrameMapper mapper, Report report, string sdkDir)
     {
         for (int round = 1; round <= 5; round++)
         {
-            Console.WriteLine("Riapri LMU ed entra in pista. Sul rettilineo principale, sopra i 200 km/h e in linea retta,");
-            Console.WriteLine("LASCIA il volante per 3 secondi tenendo le mani vicine, poi riprendilo. Ripeti in 3 giri diversi.");
+            Console.WriteLine("Riapri LMU ed entra in pista. Sul rettilineo principale, sopra i 200 km/h e in linea retta:");
+            Console.WriteLine("  1. dai un colpo secco di FRIZIONE (giù e su in meno di un secondo): è il segnale \"ora lascio\";");
+            Console.WriteLine("  2. subito dopo LASCIA il volante per 3 secondi tenendo le mani vicine, poi riprendilo.");
+            Console.WriteLine("Ripeti in 3 giri diversi. Il segnale serve a misurare anche i rilasci in cui il volante resta fermo.");
             Console.WriteLine("Se l'oscillazione diventa violenta, riprendi subito il volante. INVIO per terminare prima.");
             HandsOffResult result = new([], double.NaN, double.NaN, HandsOffAnalysis.DefaultTargetDamping, false);
             long lastAnalysis = 0;
@@ -143,9 +171,9 @@ static int Interactive(FrameMapper mapper, Report report, string sdkDir)
                         result = HandsOffAnalysis.Analyse(f);
                     }
 
-                    return result.Episodes.Count(e => e.SpeedKmh >= 180) >= 3;
+                    return result.Trials >= 3;
                 },
-                f => F($"giro {Last(f)?.Lap} | {Last(f)?.SpeedKmh:0} km/h | episodi riconosciuti {result.Episodes.Count}/3"));
+                f => F($"giro {Last(f)?.Lap} | {Last(f)?.SpeedKmh:0} km/h | frizione {Pct(Last(f)?.Clutch ?? 0)} | rilasci riconosciuti {result.Trials}/3"));
             result = HandsOffAnalysis.Analyse(frames);
             report.Section(F($"T2 – Stabilità, prova {round} (NDP {ndp:0}%)"));
             report.Block(DescribeHandsOff(result));
@@ -162,9 +190,9 @@ static int Interactive(FrameMapper mapper, Report report, string sdkDir)
                 break;
             }
 
-            if (result.Episodes.Count == 0)
+            if (result.Trials == 0)
             {
-                Console.WriteLine("Non ho riconosciuto episodi: ripeti il rilascio del volante sul rettilineo.");
+                Console.WriteLine("Non ho riconosciuto rilasci: ricorda il colpo di frizione prima di lasciare il volante, in rettilineo e sopra i 100 km/h.");
                 if (!Ask.YesNo("Ripeto la prova?"))
                 {
                     break;

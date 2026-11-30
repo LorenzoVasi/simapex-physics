@@ -16,6 +16,7 @@ namespace SimApex.Analysis.Tuning;
 /// <param name="AbsActive">Whether ABS is intervening.</param>
 /// <param name="AbsMap">ABS setting index as reported by the game (not necessarily the number shown on screen).</param>
 /// <param name="OnKerb">Whether a front wheel is on a rumble strip.</param>
+/// <param name="Clutch">Unfiltered clutch input, 0..1. Used as the driver's marker in test T2.</param>
 public readonly record struct TelemetryFrame(
     double Time,
     int Lap,
@@ -28,4 +29,5 @@ public readonly record struct TelemetryFrame(
     double Brake,
     bool AbsActive,
     int AbsMap,
-    bool OnKerb);
+    bool OnKerb,
+    double Clutch = 0);

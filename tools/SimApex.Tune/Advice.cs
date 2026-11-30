@@ -43,26 +43,48 @@ internal static class Advice
     public static string DescribeHandsOff(HandsOffResult r)
     {
         var sb = new StringBuilder();
-        if (r.Episodes.Count == 0)
+        if (r.Trials == 0)
         {
-            sb.AppendLine("Nessun episodio a volante libero riconosciuto.");
+            sb.AppendLine("Nessun rilascio del volante riconosciuto (né segnato con la frizione né con oscillazione visibile).");
             return sb.ToString();
         }
 
         sb.AppendLine(F($"Oscillazione tipica a mani sul volante (3–9 Hz): {r.BaselineAmplitude:0.0000} della rotazione totale."));
-        foreach (var e in r.Episodes)
+        if (r.MarkedReleases.Count > 0)
         {
-            string zeta = double.IsNaN(e.DampingRatio) ? "n/d" : F($"{e.DampingRatio:0.000}");
-            string verdict = double.IsNaN(e.DampingRatio) ? "non misurabile"
-                : e.DampingRatio < 0 ? "CRESCE da sola (instabile)"
-                : e.DampingRatio < r.TargetDampingRatio ? "poco smorzata" : "smorzata (OK)";
-            sb.AppendLine(F($"  t={e.Start:0.0}s  {e.SpeedKmh:0} km/h  {e.FrequencyHz:0.00} Hz  ampiezza {e.Amplitude:0.000} ({e.AmplitudeRatio:0}× normale, ≈{e.Amplitude * 360:0}° su 720°)  ζ={zeta}  FFB saturo {Pct(e.FfbSaturation)}  → {verdict}"));
+            sb.AppendLine("Rilasci segnati con la frizione:");
+            foreach (var x in r.MarkedReleases)
+            {
+                string verdict = !x.Oscillating ? "nessuna oscillazione oltre il livello a mani sul volante → stabile (OK)"
+                    : x.Episode is null ? "oscilla, smorzamento non misurabile"
+                    : F($"oscilla a {x.Episode.FrequencyHz:0.00} Hz, ζ={x.Episode.DampingRatio:0.000} → {Verdict(x.Episode.DampingRatio, r.TargetDampingRatio)}");
+                sb.AppendLine(F($"  t={x.Time:0.0}s  {x.SpeedKmh:0} km/h  analizzati {x.Duration:0.0} s  picco {x.Amplitude:0.000} (≈{x.Amplitude * 360:0.0}° su 720°, banda {x.AmplitudeRatio:0.0}× normale)  → {verdict}"));
+            }
+
+            sb.AppendLine("  Nota: il programma non può sapere se le mani si sono davvero staccate; un rilascio \"stabile\" vale solo se l'hai lasciato davvero.");
         }
 
-        sb.AppendLine(F($"ζ mediano {r.MedianDampingRatio:0.000}; obiettivo ≥ {r.TargetDampingRatio:0.00} (oscillazione sotto il 10% entro ~3 cicli). Esito: {(r.Passed ? "SUPERATO" : "NON superato")}."));
+        var unmarked = r.Episodes.Where(e => !r.MarkedReleases.Any(x => HandsOffResult.Overlaps(x, e))).ToList();
+        if (unmarked.Count > 0)
+        {
+            sb.AppendLine("Oscillazioni riconosciute automaticamente:");
+        }
+
+        foreach (var e in unmarked)
+        {
+            string zeta = double.IsNaN(e.DampingRatio) ? "n/d" : F($"{e.DampingRatio:0.000}");
+            sb.AppendLine(F($"  t={e.Start:0.0}s  {e.SpeedKmh:0} km/h  {e.FrequencyHz:0.00} Hz  ampiezza {e.Amplitude:0.000} ({e.AmplitudeRatio:0}× normale, ≈{e.Amplitude * 360:0}° su 720°)  ζ={zeta}  FFB saturo {Pct(e.FfbSaturation)}  → {Verdict(e.DampingRatio, r.TargetDampingRatio)}"));
+        }
+
+        string median = r.Episodes.Count > 0 ? F($"ζ mediano delle oscillazioni {r.MedianDampingRatio:0.000}; ") : "";
+        sb.AppendLine(F($"{median}obiettivo ζ ≥ {r.TargetDampingRatio:0.00} (oscillazione sotto il 10% entro ~3 cicli). Esito: {(r.Passed ? "SUPERATO" : "NON superato")}."));
         return sb.ToString();
     }
 
+    private static string Verdict(double zeta, double target) =>
+        double.IsNaN(zeta) ? "non misurabile"
+        : zeta < 0 ? "CRESCE da sola (instabile)"
+        : zeta < target ? "poco smorzata" : "smorzata (OK)";
     // ---------------------------------------------------------------- T3
     public static string DescribeBrake(BrakeTrackResult r)
     {

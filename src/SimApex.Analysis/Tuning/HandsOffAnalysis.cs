@@ -23,13 +23,44 @@ public sealed record HandsOffEpisode(
     double FfbSaturation,
     int PeaksUsed);
 
+/// <summary>
+/// A release declared by the driver with the clutch marker (tap the clutch, then let go of the wheel).
+/// Unlike automatic detection, it is found even when nothing oscillates, so a stable release is measurable.
+/// </summary>
+/// <param name="Time">Game time when the clutch went back up, s.</param>
+/// <param name="Duration">Length of the analysed window (until brake, cornering or 4 s), s.</param>
+/// <param name="SpeedKmh">Mean speed in the window, km/h.</param>
+/// <param name="Amplitude">Peak steering deviation from the slow trend in the window, fraction of full lock.</param>
+/// <param name="AmplitudeRatio">Strongest 1.5 s 3–9 Hz band amplitude relative to the hands-on baseline.</param>
+/// <param name="Oscillating">True when the amplitude clearly exceeds the hands-on level.</param>
+/// <param name="Episode">Envelope fit when oscillating, otherwise null.</param>
+public sealed record HandsOffRelease(double Time, double Duration, double SpeedKmh, double Amplitude, double AmplitudeRatio, bool Oscillating, HandsOffEpisode? Episode);
+
 /// <summary>Summary of test T2.</summary>
-/// <param name="Episodes">Detected episodes.</param>
+/// <param name="Episodes">Automatically detected oscillation episodes.</param>
 /// <param name="BaselineAmplitude">Median 3–9 Hz amplitude on straights (hands on), fraction of full lock.</param>
 /// <param name="MedianDampingRatio">Median ζ over episodes.</param>
 /// <param name="TargetDampingRatio">Pass threshold.</param>
-/// <param name="Passed">True when every episode has ζ ≥ target and none is a self-sustained oscillation.</param>
-public sealed record HandsOffResult(IReadOnlyList<HandsOffEpisode> Episodes, double BaselineAmplitude, double MedianDampingRatio, double TargetDampingRatio, bool Passed);
+/// <param name="Passed">True when there is at least one release or episode, every episode has ζ ≥ target, and every
+/// marked release is either calm or damped with ζ ≥ target.</param>
+/// <param name="Releases">Releases marked by the driver with the clutch.</param>
+public sealed record HandsOffResult(
+    IReadOnlyList<HandsOffEpisode> Episodes,
+    double BaselineAmplitude,
+    double MedianDampingRatio,
+    double TargetDampingRatio,
+    bool Passed,
+    IReadOnlyList<HandsOffRelease>? Releases = null)
+{
+    /// <summary>Marked releases (empty when none).</summary>
+    public IReadOnlyList<HandsOffRelease> MarkedReleases => Releases ?? [];
+
+    /// <summary>Releases plus unmarked episodes: what counts towards the three trials of T2.</summary>
+    public int Trials => MarkedReleases.Count + Episodes.Count(e => !MarkedReleases.Any(r => Overlaps(r, e)));
+
+    /// <summary>True when an automatic episode is the same event as a marked release.</summary>
+    public static bool Overlaps(HandsOffRelease r, HandsOffEpisode e) => e.End >= r.Time - 1 && e.Start <= r.Time + r.Duration + 1;
+}
 
 /// <summary>
 /// Test T2: the driver releases the wheel on a straight. The free response of wheel + base + game FFB is
@@ -96,9 +127,109 @@ public static class HandsOffAnalysis
             e++;
         }
 
+        var releases = MarkedReleases(rs, baseline, minSpeedKmh, minAmplitude);
         double medianZeta = episodes.Count > 0 ? Stats.Percentile(episodes.Select(x => x.DampingRatio), 0.5) : double.NaN;
-        bool passed = episodes.Count > 0 && episodes.All(x => x.DampingRatio >= targetDamping);
-        return new HandsOffResult(episodes, baseline, medianZeta, targetDamping, passed);
+        var result = new HandsOffResult(episodes, baseline, medianZeta, targetDamping, false, releases);
+        bool passed = result.Trials > 0
+            && episodes.All(x => x.DampingRatio >= targetDamping)
+            && releases.All(r => !r.Oscillating || r.Episode?.DampingRatio >= targetDamping);
+        return result with { Passed = passed };
+    }
+
+    /// <summary>Clutch marker thresholds: pressed above <see cref="ClutchDown"/>, back below <see cref="ClutchUp"/> within <see cref="MaxTap"/> s.</summary>
+    public const double ClutchDown = 0.6;
+    public const double ClutchUp = 0.2;
+    public const double MaxTap = 1.5;
+
+    /// <summary>Times (s) of clutch taps at speed: the driver's "I am letting go now" marker.</summary>
+    public static IReadOnlyList<double> FindMarkers(IReadOnlyList<TelemetryFrame> frames, double minSpeedKmh = 100)
+    {
+        ArgumentNullException.ThrowIfNull(frames);
+        var markers = new List<double>();
+        for (int i = 1; i < frames.Count; i++)
+        {
+            if (frames[i].Clutch <= ClutchDown || frames[i - 1].Clutch > ClutchDown)
+            {
+                continue;
+            }
+
+            int j = i;
+            while (j < frames.Count && frames[j].Clutch >= ClutchUp && frames[j].Time - frames[i].Time <= MaxTap)
+            {
+                j++;
+            }
+
+            if (j < frames.Count && frames[j].Clutch < ClutchUp && frames[j].SpeedKmh >= minSpeedKmh
+                && (markers.Count == 0 || frames[j].Time - markers[^1] >= 3))
+            {
+                markers.Add(frames[j].Time);
+            }
+
+            i = j;
+        }
+
+        return markers;
+    }
+
+    private static List<HandsOffRelease> MarkedReleases(List<TelemetryFrame> rs, double baseline, double minSpeedKmh, double minAmplitude)
+    {
+        var releases = new List<HandsOffRelease>();
+        int k = 0;
+        foreach (double t in FindMarkers(rs, minSpeedKmh))
+        {
+            // The hands leave the wheel just after the clutch comes back up.
+            while (k < rs.Count && rs[k].Time < t + 0.3)
+            {
+                k++;
+            }
+
+            int start = k, end = k;
+            while (end < rs.Count && end - start < 4 * Rate)
+            {
+                var f = rs[end];
+                if (f.SpeedKmh < minSpeedKmh || Math.Abs(f.LatAccelG) >= 0.5 || f.Brake >= 0.05 || f.Clutch > ClutchDown)
+                {
+                    break;
+                }
+
+                end++;
+            }
+
+            int len = end - start;
+            if (len < 1.5 * Rate)
+            {
+                continue;
+            }
+
+            // A well-damped response is over in a fraction of a second: take the strongest 1.5 s sub-window
+            // so it is not diluted by the calm rest of the window.
+            int sub = (int)(1.5 * Rate);
+            double amp = 0, freq = 0;
+            for (int a = start; a + sub <= end; a += (int)(0.25 * Rate))
+            {
+                var (am, fr) = BandAmplitude(rs, a, sub);
+                if (am > amp)
+                {
+                    (amp, freq) = (am, fr);
+                }
+            }
+
+            double ratio = amp / baseline;
+            // The band amplitude says whether there is more 3–9 Hz motion than with hands on; the peak deviation
+            // (in fractions of full lock, like minAmplitude) says whether it is large enough to matter.
+            var ep = Episode(rs, start, end, freq, ratio);
+            double peak = ep?.Amplitude ?? 0;
+            bool oscillating = ratio > 3 && peak >= minAmplitude / 2;
+            double speed = 0;
+            for (int i = start; i < end; i++)
+            {
+                speed += rs[i].SpeedKmh;
+            }
+
+            releases.Add(new HandsOffRelease(t, len / Rate, speed / len, peak, ratio, oscillating, oscillating ? ep : null));
+        }
+
+        return releases;
     }
 
     private static HandsOffEpisode? Episode(List<TelemetryFrame> rs, int start, int end, double freq, double ratio)
@@ -138,7 +269,8 @@ public static class HandsOffAnalysis
         double firstPeak = peaks.Count > 0 ? peaks[0].T : 0;
         var fit = peaks.Where(p => p.T <= firstPeak + 1.5).ToList();
         double rate = double.NaN;
-        if (fit.Count >= 3)
+        // Two peaks are enough for a logarithmic decrement; a strongly damped release rarely shows more above 10%.
+        if (fit.Count >= 2)
         {
             double mt = fit.Average(p => p.T), ml = fit.Average(p => Math.Log(p.A));
             double num = fit.Sum(p => (p.T - mt) * (Math.Log(p.A) - ml));

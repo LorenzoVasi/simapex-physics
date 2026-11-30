@@ -23,6 +23,7 @@ internal sealed class FrameMapper(LmuTelemetryDecoder decoder)
     private readonly int _absMap = decoder.IndexOf("abs_setting");
     private readonly int _kerbL = decoder.IndexOf("surface_type_fl");
     private readonly int _kerbR = decoder.IndexOf("surface_type_fr");
+    private readonly int _clutch = decoder.IndexOf("clutch_raw");
     private readonly double[] _values = new double[decoder.Channels.Count];
 
     public LmuTelemetryDecoder Decoder { get; } = decoder;
@@ -39,7 +40,7 @@ internal sealed class FrameMapper(LmuTelemetryDecoder decoder)
         Decoder.Decode(memory, slot, _values);
         var v = _values;
         return new TelemetryFrame(v[_et], (int)v[_lap], v[_speed], v[_ffb], v[_torque], v[_steer], v[_lat], v[_long], v[_brake],
-            v[_abs] != 0, (int)v[_absMap], v[_kerbL] == 5 || v[_kerbR] == 5);
+            v[_abs] != 0, (int)v[_absMap], v[_kerbL] == 5 || v[_kerbR] == 5, v[_clutch]);
     }
 }
 
